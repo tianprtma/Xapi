@@ -501,6 +501,7 @@ bash docs-ui/build.sh                 # esbuild → docs-ui/dist/bundle.js (~285
 | `CLIENT_POOL_MAX` | `50` | max pooled HTTP sessions |
 | `CLIENT_POOL_TTL` | `600` | seconds (10 min) |
 | `PLAYWRIGHT_MAX_CONCURRENT` | `4` | concurrent headless Chrome pages |
+| `HEADER_PARITY` | `0` | `1` = header persis XHR browser (hilangkan `upgrade-insecure-requests`/`sec-fetch-user` bawaan curl_cffi; urutan header sesuai HAR X). Default `0` = perilaku lama |
 | `XCHAT_PROFILE_DIR` | `.xchat_profiles` | induk direktori profil persist XChat (cookie sesi + kunci E2EE di disk — lindungi!) |
 | `XCHAT_PERSISTENT_MAX` | `3` | max profil/context persist aktif (LRU; evict aman — unlock state di disk) |
 | `WEB_CONCURRENCY` | `1` | uvicorn workers. **Cache per-worker**, recommended `1` |

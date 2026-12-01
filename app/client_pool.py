@@ -21,6 +21,7 @@ from curl_cffi.requests import AsyncSession
 from .config import (
     CLIENT_POOL_MAX,
     CLIENT_POOL_TTL,
+    HEADER_PARITY,
     gen_ct0,
     headers_for_token,
     profile_for_token,
@@ -111,6 +112,9 @@ class ClientPool:
                 kwargs: dict[str, Any] = dict(
                     cookies={"auth_token": auth_token, "ct0": gen_ct0()},
                     headers=headers,
+                    # HEADER_PARITY=1: jangan biarkan curl_cffi menambah default
+                    # header browser (termasuk header navigasi yg tidak ada di XHR).
+                    default_headers=not HEADER_PARITY,
                     timeout=20.0,
                     impersonate=prof["impersonate"],
                     allow_redirects=True,

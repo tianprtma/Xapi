@@ -22,6 +22,7 @@ from .client_pool import ClientPool, pooled_client
 from .config import (
     AUTH_TOKEN_PATTERN,
     DEFAULT_HEADERS,
+    HEADER_PARITY,
     HOMEPAGE_URL,
     VIEWER_URL,
     VIEWER_FEATURES,
@@ -152,6 +153,9 @@ def make_client(auth_token: str) -> AsyncSession:
     kwargs: dict[str, Any] = dict(
         cookies={"auth_token": auth_token, "ct0": gen_ct0()},
         headers=headers,
+        # HEADER_PARITY=1: header persis XHR browser (tanpa default header
+        # navigasi bawaan curl_cffi seperti upgrade-insecure-requests).
+        default_headers=not HEADER_PARITY,
         timeout=20.0,
         impersonate=prof["impersonate"],
         allow_redirects=True,

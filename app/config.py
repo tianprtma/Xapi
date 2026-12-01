@@ -122,22 +122,28 @@ def gen_ct0() -> str:
 # ──────────────────────────── Default headers ────────────────────────────
 
 # Header dasar X web client (Fetch API + CORS preflight).
+# Urutan key = urutan di wire (curl mempertahankan insertion order). Disusun
+# meniru XHR X yang asli (analisa HAR): accept → accept-encoding →
+# accept-language → … → sec-ch-ua* → sec-fetch-* → user-agent → x-twitter-*.
+# `content-type`, `authorization`, `x-csrf-token`, dan `x-client-transaction-id`
+# ditambahkan per-request oleh api_headers()/client dan muncul setelah blok ini.
 DEFAULT_HEADERS: dict[str, str] = {
-    "user-agent": BROWSER_PROFILES[0]["user_agent"],
     "accept": "*/*",
+    "accept-encoding": "gzip, deflate, br, zstd",
     "accept-language": "en-US,en;q=0.9",
     "origin": "https://x.com",
+    "priority": "u=1, i",
     "referer": "https://x.com/home",
-    "x-twitter-active-user": "yes",
-    "x-twitter-auth-type": "OAuth2Session",
-    "x-twitter-client-language": "en",
     "sec-ch-ua": BROWSER_PROFILES[0]["sec_ch_ua"],
     "sec-ch-ua-mobile": "?0",
     "sec-ch-ua-platform": BROWSER_PROFILES[0]["sec_ch_ua_platform"],
     "sec-fetch-dest": "empty",
     "sec-fetch-mode": "cors",
     "sec-fetch-site": "same-origin",
-    "priority": "u=1, i",
+    "user-agent": BROWSER_PROFILES[0]["user_agent"],
+    "x-twitter-active-user": "yes",
+    "x-twitter-auth-type": "OAuth2Session",
+    "x-twitter-client-language": "en",
 }
 
 # ──────────────────────────── Viewer / Search features ────────────────────────────
@@ -951,6 +957,15 @@ ENABLE_RAW: bool = os.environ.get("ENABLE_RAW", "1").strip().lower() not in ("0"
 # Disable `?auth_token=` query auth (env ALLOW_QUERY_AUTH=0). Default 1 (allowed for dev).
 # Strongly recommend 0 di production — query string ke-log di reverse proxy.
 ALLOW_QUERY_AUTH: bool = os.environ.get("ALLOW_QUERY_AUTH", "1").strip().lower() not in ("0", "false", "no")
+
+# Header parity dengan XHR browser asli (hasil analisa HAR x.com, Des 2025/2026):
+# 1 = matikan default header bawaan curl_cffi (yang menyisipkan header navigasi
+#     `upgrade-insecure-requests` + `sec-fetch-user` — tidak pernah dikirim XHR
+#     X yang asli) dan pakai urutan/isi header kita sendiri (lihat DEFAULT_HEADERS).
+# 0 (default) = perilaku lama (curl_cffi menambahkan default browser headers).
+# Aman dinyalakan/dimatikan kapan saja; nilai header fungsional (cookie,
+# authorization, csrf, TID) tidak berubah.
+HEADER_PARITY: bool = os.environ.get("HEADER_PARITY", "0").strip().lower() in ("1", "true", "yes")
 
 # Max body size dalam bytes (default 1 MB).
 MAX_BODY_SIZE: int = int(os.environ.get("MAX_BODY_SIZE", str(1 * 1024 * 1024)))

@@ -175,10 +175,10 @@ Semua endpoint butuh `auth_token` cookie. Token di-pass via:
 | GET | `/2/users/by?usernames=` | curl_cffi | bulk by handle (max 100) |
 | GET | `/2/users?ids=` | playwright | bulk by id (max 100) |
 | GET | `/2/users/{id}` | playwright | UserByRestId (CF-gated) |
-| GET | `/2/users/search?query=` | playwright | search users |
+| GET | `/2/users/search?query=` | GraphQL + PW fallback | SearchTimeline (product=People) |
 | GET | `/2/users/{id}/tweets` | curl_cffi | UserTweets |
 | GET | `/2/users/{id}/tweets/replies` | playwright* | UserTweetsAndReplies |
-| GET | `/2/users/{id}/mentions` | playwright | SearchTimeline @handle |
+| GET | `/2/users/{id}/mentions` | GraphQL + PW fallback | SearchTimeline `@handle` |
 | GET | `/2/users/{id}/media` | curl_cffi | UserMedia |
 | GET | `/2/users/{id}/liked_tweets` | curl_cffi | Likes |
 | GET | `/2/users/{id}/followers` | playwright* | Followers |
@@ -186,7 +186,7 @@ Semua endpoint butuh `auth_token` cookie. Token di-pass via:
 | GET | `/2/users/{id}/blocking` | curl_cffi | own blocking list |
 | GET | `/2/users/{id}/muting` | curl_cffi | own muting list |
 | GET | `/2/users/{id}/affiliates` | playwright | affiliations / highlights |
-| GET | `/2/users/reposts_of_me` | playwright | search nativeretweets |
+| GET | `/2/users/reposts_of_me` | GraphQL + PW fallback | search `filter:nativeretweets` |
 | GET | `/2/users/{id}/timelines/reverse_chronological` | curl_cffi | HomeLatestTimeline |
 | GET | `/2/home_timeline` | curl_cffi | HomeTimeline (For You) |
 | GET | `/2/tweets?ids=` | curl_cffi | bulk lookup (max 100) |
@@ -194,8 +194,8 @@ Semua endpoint butuh `auth_token` cookie. Token di-pass via:
 | GET | `/2/tweets/{id}/detail` | curl_cffi | TweetDetail + replies |
 | GET | `/2/tweets/{id}/liking_users` | curl_cffi | Favoriters |
 | GET | `/2/tweets/{id}/retweeted_by` | curl_cffi | Retweeters |
-| GET | `/2/tweets/{id}/quote_tweets` | playwright | SearchTimeline (`quoted_tweet_id:`) |
-| GET | `/2/tweets/search/recent?query=` | playwright | SearchTimeline |
+| GET | `/2/tweets/{id}/quote_tweets` | GraphQL + PW fallback | SearchTimeline `quoted_tweet_id:` |
+| GET | `/2/tweets/search/recent?query=` | GraphQL + PW fallback | SearchTimeline |
 | GET | `/2/lists/{id}` | curl_cffi | ListByRestId |
 | GET | `/2/lists/{id}/tweets` | curl_cffi | ListLatestTweetsTimeline |
 | GET | `/2/lists/{id}/members` | curl_cffi | ListMembers |

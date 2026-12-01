@@ -376,14 +376,31 @@ async def v2_quote_tweets(
     """Mirror: GET /2/tweets/{id}/quote_tweets → SearchTimeline (filter:quote)."""
     tok = extract_bearer(authorization, auth_token)
     q = f"quoted_tweet_id:{tweet_id}"
-    pw = await search_via_browser(auth_token=tok, q=q, search_type="Latest")
-    result = {
-        "engine": "playwright",
-        "status": pw["status"],
-        "http_status": pw.get("http_status") or (200 if pw.get("status") == "ok" else 502),
-        "data": pw.get("data"),
-        "error": pw.get("error"),
+    # GraphQL-first (cepat, <1s); Playwright hanya fallback saat GQL gagal.
+    variables: dict[str, Any] = {
+        "rawQuery": q, "count": max_results,
+        "product": "Latest", "querySource": "typed_query",
     }
+    if pagination_token:
+        variables["cursor"] = pagination_token
+    gql = await graphql_call("SearchTimeline", variables, tok, method="POST")
+    if gql.get("status") == "ok":
+        return finalize(
+            {"engine": "graphql", "status": "ok", "http_status": 200,
+             "data": gql.get("data"), "error": None},
+            format_tweet_collection, raw=bool(raw),
+        )
+    try:
+        pw = await search_via_browser(auth_token=tok, q=q, search_type="Latest")
+        result = {
+            "engine": "playwright",
+            "status": pw["status"],
+            "http_status": pw.get("http_status") or (200 if pw.get("status") == "ok" else 502),
+            "data": pw.get("data"),
+            "error": pw.get("error"),
+        }
+    except Exception:  # noqa: BLE001 — PW disabled/launch gagal → surface error GQL
+        return finalize(gql, format_tweet_collection, raw=bool(raw))
     return finalize(result, format_tweet_collection, raw=bool(raw))
 
 

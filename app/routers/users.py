@@ -295,6 +295,7 @@ async def v2_users_public_keys() -> JSONResponse:
 @router.get("/2/users/reposts_of_me")
 async def v2_reposts_of_me(
     max_results: int = Query(20, ge=1, le=100),
+    pagination_token: Optional[str] = Query(None),
     authorization: Optional[str] = Header(None),
     auth_token: Optional[str] = Query(None),
     raw: int = Query(0),
@@ -316,14 +317,30 @@ async def v2_reposts_of_me(
     if not handle:
         return JSONResponse(status_code=500, content=format_error("Internal", "unresolved screen_name", "internal", 500))
     q = f"filter:nativeretweets from:{handle}"
-    pw = await search_via_browser(auth_token=tok, q=q, search_type="Latest")
-    result = {
-        "engine": "playwright",
-        "status": pw["status"],
-        "http_status": pw.get("http_status") or (200 if pw.get("status") == "ok" else 502),
-        "data": pw.get("data"),
-        "error": pw.get("error"),
+    variables: dict[str, Any] = {
+        "rawQuery": q, "count": max_results,
+        "product": "Latest", "querySource": "typed_query",
     }
+    if pagination_token:
+        variables["cursor"] = pagination_token
+    gql = await graphql_call("SearchTimeline", variables, tok, method="POST")
+    if gql.get("status") == "ok":
+        return finalize(
+            {"engine": "graphql", "status": "ok", "http_status": 200,
+             "data": gql.get("data"), "error": None},
+            format_tweet_collection, raw=bool(raw),
+        )
+    try:
+        pw = await search_via_browser(auth_token=tok, q=q, search_type="Latest")
+        result = {
+            "engine": "playwright",
+            "status": pw["status"],
+            "http_status": pw.get("http_status") or (200 if pw.get("status") == "ok" else 502),
+            "data": pw.get("data"),
+            "error": pw.get("error"),
+        }
+    except Exception:  # noqa: BLE001
+        return finalize(gql, format_tweet_collection, raw=bool(raw))
     return finalize(result, format_tweet_collection, raw=bool(raw))
 
 
@@ -792,14 +809,33 @@ async def v2_mentions(
             status_code=400,
             content=format_error("Bad Request", "username unresolved", "bad_request", 400),
         )
-    pw = await search_via_browser(auth_token=tok, q=f"@{handle}", search_type="Latest")
-    result = {
-        "engine": "playwright",
-        "status": pw["status"],
-        "http_status": pw.get("http_status") or (200 if pw.get("status") == "ok" else 502),
-        "data": pw.get("data"),
-        "error": pw.get("error"),
+    # GraphQL-first (cepat, <1s); Playwright hanya fallback saat GQL gagal.
+    variables: dict[str, Any] = {
+        "rawQuery": f"@{handle}",
+        "count": max_results,
+        "product": "Latest",
+        "querySource": "typed_query",
     }
+    if pagination_token:
+        variables["cursor"] = pagination_token
+    gql = await graphql_call("SearchTimeline", variables, tok, method="POST")
+    if gql.get("status") == "ok":
+        return finalize(
+            {"engine": "graphql", "status": "ok", "http_status": 200,
+             "data": gql.get("data"), "error": None},
+            format_tweet_collection, raw=bool(raw),
+        )
+    try:
+        pw = await search_via_browser(auth_token=tok, q=f"@{handle}", search_type="Latest")
+        result = {
+            "engine": "playwright",
+            "status": pw["status"],
+            "http_status": pw.get("http_status") or (200 if pw.get("status") == "ok" else 502),
+            "data": pw.get("data"),
+            "error": pw.get("error"),
+        }
+    except Exception:  # noqa: BLE001 — Playwright disabled/launch gagal → surface error GQL
+        return finalize(gql, format_tweet_collection, raw=bool(raw))
     return finalize(result, format_tweet_collection, raw=bool(raw))
 
 

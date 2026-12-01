@@ -8,11 +8,11 @@ publik + intercept network response.
 from __future__ import annotations
 
 import contextvars
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
-from playwright_search import fetch_via_browser
+from playwright_search import fetch_via_browser, search_via_browser
 
-from .clients import graphql_call
+from .clients import graphql_call, is_dead_proxy_error_result
 from .config import redact_proxy_creds
 
 _LAST_RESOLVE_SCREEN_NAME_ERR: contextvars.ContextVar[Optional[dict[str, Any]]] = contextvars.ContextVar(
@@ -109,3 +109,72 @@ async def tweet_author_handle(tweet_id: str, auth_token: str) -> Optional[str]:
             "data": None,
         })
         return None
+
+
+_SEARCH_PRODUCTS: dict[str, str] = {
+    "Latest": "Latest",
+    "Top": "Top",
+    "Media": "Media",
+    "People": "People",
+}
+
+
+async def search_timeline_with_fallback(
+    *,
+    query: str,
+    auth_token: str,
+    max_results: int = 20,
+    cursor: Optional[str] = None,
+    search_type: str = "Latest",
+    graphql_fn: Optional[Callable[..., Any]] = None,
+    browser_fn: Optional[Callable[..., Any]] = None,
+) -> dict[str, Any]:
+    """Run SearchTimeline GraphQL first, falling back to Playwright only when safe.
+
+    Short-circuits without launching a browser on invalid tokens (401), paginated
+    cursors (browser search cannot honour cursors), or dead-proxy failures, and
+    preserves upstream 429 rate-limit responses when Playwright fallback errors.
+    """
+    product = _SEARCH_PRODUCTS.get(search_type, "Latest")
+    variables: dict[str, Any] = {
+        "rawQuery": query,
+        "count": max_results,
+        "product": product,
+        "querySource": "typed_query",
+    }
+    if cursor:
+        variables["cursor"] = cursor
+
+    gql = await (graphql_fn or graphql_call)(
+        "SearchTimeline", variables, auth_token, method="POST"
+    )
+    if gql.get("status") == "ok":
+        return {
+            "engine": "graphql",
+            "status": "ok",
+            "http_status": 200,
+            "data": gql.get("data"),
+            "error": None,
+        }
+    if (
+        gql.get("status") == "invalid"
+        or cursor
+        or is_dead_proxy_error_result(gql)
+    ):
+        return gql
+
+    try:
+        pw = await (browser_fn or search_via_browser)(
+            auth_token=auth_token, q=query, search_type=search_type
+        )
+        if pw.get("status") == "error" and gql.get("http_status") == 429:
+            return gql
+        return {
+            "engine": "playwright",
+            "status": pw["status"],
+            "http_status": pw.get("http_status") or (200 if pw.get("status") == "ok" else 502),
+            "data": pw.get("data"),
+            "error": pw.get("error"),
+        }
+    except Exception:  # noqa: BLE001 — PW disabled/launch failed → surface GQL error
+        return gql

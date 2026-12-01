@@ -50,7 +50,6 @@ from ..clients import (
     dm_call,
     dm_conv_id_for,
     graphql_call,
-    is_dead_proxy_error_result,
     media_upload,
     rest_call,
 )
@@ -66,7 +65,7 @@ from ..config import (
     WEB_BEARER,
     redact_proxy_creds,
 )
-from ..playwright_helpers import resolve_screen_name, tweet_author_handle
+from ..playwright_helpers import resolve_screen_name, search_timeline_with_fallback, tweet_author_handle
 from ..responses import batch_finalize, finalize, stub_501, wrap, write_finalize
 
 
@@ -219,48 +218,16 @@ async def v2_tweets_search_recent(
     fallback bila GraphQL gagal.
     """
     tok = extract_bearer(authorization, auth_token)
-    product = {"Latest": "Latest", "Top": "Top",
-               "Media": "Media", "People": "People"}.get(type, "Latest")
-    variables: dict[str, Any] = {
-        "rawQuery": query,
-        "count": max_results,
-        "product": product,
-        "querySource": "typed_query",
-    }
-    if next_token:
-        variables["cursor"] = next_token
-    gql = await graphql_call("SearchTimeline", variables, tok, method="POST")
-    if gql.get("status") == "ok":
-        result = {
-            "engine": "graphql",
-            "status": "ok",
-            "http_status": 200,
-            "data": gql.get("data"),
-            "error": None,
-        }
-        fmt = format_tweet_collection if type != "People" else (lambda g: format_tweet_collection(g, item="user"))
-        return finalize(result, fmt, raw=bool(raw))
     fmt = format_tweet_collection if type != "People" else (lambda g: format_tweet_collection(g, item="user"))
-    if (
-        gql.get("status") == "invalid"
-        or next_token
-        or is_dead_proxy_error_result(gql)
-    ):
-        return finalize(gql, fmt, raw=bool(raw))
-    # fallback Playwright bila GraphQL gagal (rate limit / challenge)
-    try:
-        pw = await search_via_browser(auth_token=tok, q=query, search_type=type)
-        if pw.get("status") == "error" and gql.get("http_status") == 429:
-            return finalize(gql, fmt, raw=bool(raw))
-        result = {
-            "engine": "playwright",
-            "status": pw["status"],
-            "http_status": pw.get("http_status") or 502,
-            "data": pw.get("data"),
-            "error": pw.get("error"),
-        }
-    except Exception:
-        return finalize(gql, fmt, raw=bool(raw))
+    result = await search_timeline_with_fallback(
+        query=query,
+        auth_token=tok,
+        max_results=max_results,
+        cursor=next_token,
+        search_type=type,
+        graphql_fn=graphql_call,
+        browser_fn=search_via_browser,
+    )
     return finalize(result, fmt, raw=bool(raw))
 
 
@@ -376,31 +343,16 @@ async def v2_quote_tweets(
     """Mirror: GET /2/tweets/{id}/quote_tweets → SearchTimeline (filter:quote)."""
     tok = extract_bearer(authorization, auth_token)
     q = f"quoted_tweet_id:{tweet_id}"
-    # GraphQL-first (cepat, <1s); Playwright hanya fallback saat GQL gagal.
-    variables: dict[str, Any] = {
-        "rawQuery": q, "count": max_results,
-        "product": "Latest", "querySource": "typed_query",
-    }
-    if pagination_token:
-        variables["cursor"] = pagination_token
-    gql = await graphql_call("SearchTimeline", variables, tok, method="POST")
-    if gql.get("status") == "ok":
-        return finalize(
-            {"engine": "graphql", "status": "ok", "http_status": 200,
-             "data": gql.get("data"), "error": None},
-            format_tweet_collection, raw=bool(raw),
-        )
-    try:
-        pw = await search_via_browser(auth_token=tok, q=q, search_type="Latest")
-        result = {
-            "engine": "playwright",
-            "status": pw["status"],
-            "http_status": pw.get("http_status") or (200 if pw.get("status") == "ok" else 502),
-            "data": pw.get("data"),
-            "error": pw.get("error"),
-        }
-    except Exception:  # noqa: BLE001 — PW disabled/launch gagal → surface error GQL
-        return finalize(gql, format_tweet_collection, raw=bool(raw))
+    # GraphQL-first (cepat, <1s); Playwright hanya fallback saat GQL gagal & aman.
+    result = await search_timeline_with_fallback(
+        query=q,
+        auth_token=tok,
+        max_results=max_results,
+        cursor=pagination_token,
+        search_type="Latest",
+        graphql_fn=graphql_call,
+        browser_fn=search_via_browser,
+    )
     return finalize(result, format_tweet_collection, raw=bool(raw))
 
 

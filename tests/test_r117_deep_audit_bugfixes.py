@@ -3308,3 +3308,129 @@ async def test_pass50_dm_media_captive_portal_redirect_and_response_redaction(mo
     )
     assert resp.status_code == 502
     assert b"redirected off-domain" in resp.body
+
+
+# ── 49. SearchTimeline fallback guards across quote_tweets / reposts_of_me / mentions ──
+
+@pytest.mark.asyncio
+async def test_search_timeline_fallback_guards_all_routes():
+    from app.routers.tweets import v2_quote_tweets
+    from app.routers.users import v2_mentions, v2_reposts_of_me
+
+    tok = "a" * 40
+    auth_hdr = f"Bearer {tok}"
+    login_ok = AsyncMock(return_value={
+        "status": "valid",
+        "http_status": 200,
+        "user": {"screen_name": "me"},
+    })
+
+    routes = [
+        (
+            "quote_tweets",
+            "app.routers.tweets",
+            lambda cursor=None: v2_quote_tweets(
+                tweet_id="12345",
+                max_results=10,
+                pagination_token=cursor,
+                authorization=auth_hdr,
+                auth_token=None,
+                raw=0,
+            ),
+        ),
+        (
+            "reposts_of_me",
+            "app.routers.users",
+            lambda cursor=None: v2_reposts_of_me(
+                max_results=10,
+                pagination_token=cursor,
+                authorization=auth_hdr,
+                auth_token=None,
+                raw=0,
+            ),
+        ),
+        (
+            "mentions",
+            "app.routers.users",
+            lambda cursor=None: v2_mentions(
+                user_id="12345",
+                max_results=10,
+                pagination_token=cursor,
+                username="alice",
+                authorization=auth_hdr,
+                auth_token=None,
+                raw=0,
+            ),
+        ),
+    ]
+
+    for name, mod, call_route in routes:
+        # 1. Invalid token (401) -> short-circuits with 401, no browser fallback
+        pw_spy = AsyncMock(return_value={"status": "ok", "http_status": 200, "data": {}})
+        with (
+            patch("app.routers.users.login_with_auth_token", login_ok),
+            patch(f"{mod}.graphql_call", AsyncMock(return_value={"status": "invalid", "http_status": 401, "error": "expired"})),
+            patch(f"{mod}.search_via_browser", pw_spy),
+        ):
+            r_401 = await call_route()
+        assert r_401.status_code == 401, name
+        assert pw_spy.await_count == 0, name
+
+        # 2. pagination_token present + GraphQL error -> no silent page-1 Playwright fallback
+        pw_spy = AsyncMock(return_value={"status": "ok", "http_status": 200, "data": {}})
+        with (
+            patch("app.routers.users.login_with_auth_token", login_ok),
+            patch(f"{mod}.graphql_call", AsyncMock(return_value={"status": "error", "http_status": 403, "error": "cf challenge"})),
+            patch(f"{mod}.search_via_browser", pw_spy),
+        ):
+            r_cursor = await call_route(cursor="CURSOR_PAGE_2")
+        assert r_cursor.status_code == 502, name
+        assert pw_spy.await_count == 0, name
+
+        # 3. Dead proxy error -> short-circuits with 502, no browser fallback
+        for dead_err in (
+            {"status": "error", "http_status": 502, "error": "warm-up failed: proxy dead", "data": None},
+            {"status": "error", "http_status": 502, "error": "non-JSON response", "data": None},
+            {"status": "error", "http_status": 502, "error": "rejected by proxy/upstream (HTTP 407)", "_no_retry": True, "data": None},
+        ):
+            pw_spy = AsyncMock(return_value={"status": "ok", "http_status": 200, "data": {}})
+            with (
+                patch("app.routers.users.login_with_auth_token", login_ok),
+                patch(f"{mod}.graphql_call", AsyncMock(return_value=dead_err)),
+                patch(f"{mod}.search_via_browser", pw_spy),
+            ):
+                r_dead = await call_route()
+            assert r_dead.status_code == 502, name
+            assert pw_spy.await_count == 0, name
+
+        # 4. GraphQL 429 + Playwright error (502) -> preserves 429 rate-limit status
+        pw_err = AsyncMock(return_value={"status": "error", "http_status": 502, "error": "timeout"})
+        with (
+            patch("app.routers.users.login_with_auth_token", login_ok),
+            patch(f"{mod}.graphql_call", AsyncMock(return_value={"status": "error", "http_status": 429, "error": "rate limit"})),
+            patch(f"{mod}.search_via_browser", pw_err),
+        ):
+            r_429 = await call_route()
+        assert r_429.status_code == 429, name
+        assert pw_err.await_count == 1, name
+
+        # 5. GraphQL 403 (no cursor) + Playwright ok -> returns 200; Playwright exception -> surfaces GQL error
+        pw_ok = AsyncMock(return_value={"status": "ok", "http_status": 200, "data": {}})
+        with (
+            patch("app.routers.users.login_with_auth_token", login_ok),
+            patch(f"{mod}.graphql_call", AsyncMock(return_value={"status": "error", "http_status": 403, "error": "cf challenge"})),
+            patch(f"{mod}.search_via_browser", pw_ok),
+        ):
+            r_fb_ok = await call_route()
+        assert r_fb_ok.status_code == 200, name
+        assert pw_ok.await_count == 1, name
+
+        pw_boom = AsyncMock(side_effect=RuntimeError("playwright disabled"))
+        with (
+            patch("app.routers.users.login_with_auth_token", login_ok),
+            patch(f"{mod}.graphql_call", AsyncMock(return_value={"status": "error", "http_status": 429, "error": "rate limit"})),
+            patch(f"{mod}.search_via_browser", pw_boom),
+        ):
+            r_fb_exc = await call_route()
+        assert r_fb_exc.status_code == 429, name
+        assert pw_boom.await_count == 1, name

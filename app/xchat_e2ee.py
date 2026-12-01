@@ -2484,7 +2484,7 @@ async def send_xchat_dm_via_browser(
             except Exception:
                 # Fallback: klik tombol kirim bila Enter tidak memicu submit
                 try:
-                    await page.evaluate(
+                    clicked_btn = await page.evaluate(
                         """(sel) => {
                             const host = (() => {
     if (window.__xchatHost && window.__xchatHost.isConnected
@@ -2511,7 +2511,8 @@ async def send_xchat_dm_via_browser(
                         }""",
                         DM_COMPOSER_SELECTOR,
                     )
-                    await page.keyboard.press("Enter")
+                    if not clicked_btn:
+                        await page.keyboard.press("Enter")
                 except Exception:
                     pass
                 try:

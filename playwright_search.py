@@ -331,6 +331,7 @@ class _Socks5AuthRelayPool:
     """
 
     MAX_RELAYS = 128
+    RELAY_IDLE_TIMEOUT: float = 120.0
     _instance: "_Socks5AuthRelayPool | None" = None
 
     def __init__(self) -> None:
@@ -345,10 +346,15 @@ class _Socks5AuthRelayPool:
         return cls._instance
 
     @staticmethod
-    async def _pump(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    async def _pump(
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        *,
+        idle_timeout: float = 120.0,
+    ) -> None:
         try:
             while True:
-                chunk = await reader.read(65536)
+                chunk = await asyncio.wait_for(reader.read(65536), timeout=idle_timeout)
                 if not chunk:
                     if writer.can_write_eof():
                         writer.write_eof()
@@ -362,17 +368,18 @@ class _Socks5AuthRelayPool:
                 pass
 
     @staticmethod
-    async def _resolve_safe_upstream_host(up_host: str, up_port: int) -> str:
+    async def _resolve_safe_upstream_ips(up_host: str, up_port: int) -> list[str]:
         """Cegah DNS-rebinding SSRF pada relay SOCKS5: bila `up_host` adalah domain
         (bukan literal IP), resolve via DNS dan pastikan semua IP hasil resolusi bukan
-        loopback/private/link-local/metadata sebelum terkoneksi langsung ke IP tersebut."""
+        loopback/private/link-local/metadata sebelum terkoneksi langsung ke IP tersebut.
+        Urutkan IPv4 lebih dulu agar VPS IPv4-only dapat fallback dari domain dual-stack."""
         import ipaddress
         import socket
 
         host_clean = up_host.strip("[]")
         try:
             ipaddress.ip_address(host_clean)
-            return host_clean
+            return [host_clean]
         except ValueError:
             pass
         from app.config import _is_disallowed_proxy_ip
@@ -380,7 +387,8 @@ class _Socks5AuthRelayPool:
         infos = await asyncio.get_running_loop().getaddrinfo(
             host_clean, up_port, type=socket.SOCK_STREAM
         )
-        safe_ips: list[str] = []
+        safe_v4: list[str] = []
+        safe_v6: list[str] = []
         for info in infos:
             sockaddr = info[4]
             if not sockaddr:
@@ -389,11 +397,17 @@ class _Socks5AuthRelayPool:
             ip_obj = ipaddress.ip_address(raw_ip)
             if _is_disallowed_proxy_ip(ip_obj):
                 raise ValueError(f"DNS proxy SOCKS5 mengarah ke IP terlarang: {raw_ip}")
-            if raw_ip not in safe_ips:
-                safe_ips.append(raw_ip)
+            target = safe_v4 if isinstance(ip_obj, ipaddress.IPv4Address) else safe_v6
+            if raw_ip not in target:
+                target.append(raw_ip)
+        safe_ips = safe_v4 + safe_v6
         if not safe_ips:
             raise OSError("DNS proxy SOCKS5 tidak menghasilkan alamat IP")
-        return safe_ips[0]
+        return safe_ips
+
+    @staticmethod
+    async def _resolve_safe_upstream_host(up_host: str, up_port: int) -> str:
+        return (await _Socks5AuthRelayPool._resolve_safe_upstream_ips(up_host, up_port))[0]
 
     async def _handle_client(
         self,
@@ -440,12 +454,26 @@ class _Socks5AuthRelayPool:
                 return
 
             try:
-                connect_host = await asyncio.wait_for(
-                    self._resolve_safe_upstream_host(up_host, up_port), timeout=10.0
+                connect_ips = await asyncio.wait_for(
+                    self._resolve_safe_upstream_ips(up_host, up_port), timeout=10.0
                 )
-                up_r, up_w = await asyncio.wait_for(
-                    asyncio.open_connection(connect_host, up_port), timeout=15.0
-                )
+                loop = asyncio.get_running_loop()
+                conn_deadline = loop.time() + 15.0
+                last_conn_exc: Optional[Exception] = None
+                for cand_ip in connect_ips:
+                    rem = conn_deadline - loop.time()
+                    if rem <= 0:
+                        break
+                    try:
+                        up_r, up_w = await asyncio.wait_for(
+                            asyncio.open_connection(cand_ip, up_port),
+                            timeout=min(rem, max(5.0, rem)),
+                        )
+                        break
+                    except Exception as exc:  # noqa: BLE001
+                        last_conn_exc = exc
+                if up_r is None or up_w is None:
+                    raise last_conn_exc or OSError("gagal terhubung ke semua IP upstream SOCKS5")
             except Exception:  # noqa: BLE001
                 client_w.write(b"\x05\x01\x00\x01\x00\x00\x00\x00\x00\x00")
                 await client_w.drain()
@@ -475,7 +503,15 @@ class _Socks5AuthRelayPool:
 
             up_w.write(req_head + addr_port)
             await up_w.drain()
-            await asyncio.gather(self._pump(client_r, up_w), self._pump(up_r, client_w))
+            t_c2u = asyncio.create_task(self._pump(client_r, up_w, idle_timeout=self.RELAY_IDLE_TIMEOUT))
+            t_u2c = asyncio.create_task(self._pump(up_r, client_w, idle_timeout=self.RELAY_IDLE_TIMEOUT))
+            _, pending = await asyncio.wait({t_c2u, t_u2c}, return_when=asyncio.FIRST_COMPLETED)
+            if pending:
+                _, still_pending = await asyncio.wait(pending, timeout=1.0)
+                for t in still_pending:
+                    t.cancel()
+                if still_pending:
+                    await asyncio.gather(*still_pending, return_exceptions=True)
         except Exception:  # noqa: BLE001
             pass
         finally:
@@ -512,6 +548,7 @@ class _Socks5AuthRelayPool:
             raise ValueError("kredensial atau host proxy SOCKS5 tidak valid untuk relay")
 
         key = (up_host, int(up_port), username, password)
+        to_close: list[asyncio.AbstractServer] = []
         async with self._lock:
             existing = self._servers.get(key)
             if existing is not None and existing.is_serving() and existing.sockets:
@@ -521,10 +558,7 @@ class _Socks5AuthRelayPool:
             if existing is not None:
                 self._servers.pop(key, None)
                 self._active_conns.pop(key, None)
-                try:
-                    existing.close()
-                except Exception:  # noqa: BLE001
-                    pass
+                to_close.append(existing)
 
             server = await asyncio.start_server(
                 lambda r, w: self._handle_client(r, w, up_host, int(up_port), username, password, key),
@@ -540,13 +574,17 @@ class _Socks5AuthRelayPool:
                     break
                 old_srv = self._servers.pop(idle_key)
                 self._active_conns.pop(idle_key, None)
-                try:
-                    old_srv.close()
-                except Exception:  # noqa: BLE001
-                    pass
+                to_close.append(old_srv)
             self._servers[key] = server
             local_port = server.sockets[0].getsockname()[1]
-            return {"server": f"socks5://127.0.0.1:{local_port}"}
+
+        for old_srv in to_close:
+            try:
+                old_srv.close()
+                await asyncio.wait_for(old_srv.wait_closed(), timeout=2.0)
+            except Exception:  # noqa: BLE001
+                pass
+        return {"server": f"socks5://127.0.0.1:{local_port}"}
 
     async def close_all(self) -> None:
         async with self._lock:
@@ -959,11 +997,11 @@ class XChatContextPool:
         ct0_file = profile_dir / "ct0.txt"
         desired_proxy = proxy_for_token(auth_token)
         pw_proxy = playwright_proxy_for_token(auth_token)
-        eff_pw_proxy = await _Socks5AuthRelayPool.get().resolve_playwright_proxy(pw_proxy) if pw_proxy else None
-        eff_server = (eff_pw_proxy or {}).get("server")
 
         deadline = asyncio.get_running_loop().time() + 30.0
         while True:
+            eff_pw_proxy = await _Socks5AuthRelayPool.get().resolve_playwright_proxy(pw_proxy) if pw_proxy else None
+            eff_server = (eff_pw_proxy or {}).get("server")
             wait_ev: Optional[asyncio.Event] = None
             is_proxy_switch_waiter = False
             close_before_retry: Optional[tuple[str, BrowserContext]] = None

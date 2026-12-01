@@ -313,10 +313,12 @@ async def warm_session(
             and not server_ct0_value
             and not jar.get("guest_id")
             and isinstance(home_txt, str)
-            and home_txt.strip()
-            and not any(
-                m in home_txt.lower()
-                for m in ("twimg.com", "ondemand.s", "loading-x-anim", "twitter-site-verification", "__initial_state__")
+            and (
+                not home_txt.strip()
+                or not any(
+                    m in home_txt.lower()
+                    for m in ("twimg.com", "ondemand.s", "loading-x-anim", "twitter-site-verification", "__initial_state__")
+                )
             )
         ):
             await ClientPool.get().invalidate(auth_token, all_proxies=False)

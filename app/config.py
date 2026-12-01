@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextvars
 import hashlib
 import ipaddress
@@ -324,10 +325,17 @@ _NEXT_PROXY_LIST_ENTRY_RE = (
     r"|(?:[^\s/:'\"<>@=,]+(?::[^\s'\"<>,]+)?|\*{3})@(?:\[[0-9a-fA-F:]+\]|[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.?):\d{1,5}\b"
     r"|(?:\[[0-9a-fA-F:]+\]|[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+\.?):\d{1,5}\b)"
 )
+_HOST_AFTER_AT_RE = (
+    r"(?:\[[0-9a-fA-F:]+\](?::\d{1,5})?"
+    r"|[a-zA-Z0-9.-]+:\d{1,5}"
+    r"|[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+\.?"
+    r"|[a-zA-Z0-9-]+(?=(?:[\s/'\"<>),;\]}.!?]|:(?!\d)|$)))"
+)
 _PROXY_CREDS_RE = _re.compile(
     r"((?:https?|socks(?:4a?|5h?)?)://)"
-    r"(?:[^\s/?#:'\"<>,]+:(?![0-9]{1,5}(?:[/?#,]|$)|//)(?:(?!://)[^\s'\"<>])*?|[^\s/?#'\"<>,]+)@"
-    r"(?=(?:\[[0-9a-fA-F:]+\]|[a-zA-Z0-9.-]+)(?::\d{1,5})?(?:[\s/'\"<>),;\]}.!?#]|:(?!\d)|$))",
+    r"(?:[^\s/?#:'\"<>,]+:(?![0-9]{1,5}(?:[/?#,]|$)|//)(?:(?!://|['\"<>],)[^\s])*?|[^\s/?#'\"<>,]+)@"
+    r"(?=" + _HOST_AFTER_AT_RE + r"(?:[\s/'\"<>),;\]}.!?#]|:(?!\d)|$))"
+    r"(?!(?:(?!://|\s|,)[^\s])*@" + _HOST_AFTER_AT_RE + r"(?:[\s/'\"<>),;\]}.!?#]|:(?!\d)|$))",
     _re.IGNORECASE,
 )
 _PROXY_SHORTHAND_CREDS_RE = _re.compile(
@@ -858,6 +866,44 @@ def validate_proxy_url(raw: str) -> str:
     canon_hostport = f"{host_fmt}:{port}" if port is not None else host_fmt
     canon_netloc = f"{userinfo}@{canon_hostport}" if sep else canon_hostport
     return f"{scheme}://{canon_netloc}"
+
+
+async def validate_proxy_dns(canon_proxy_url: str, *, timeout: float = 2.0) -> None:
+    """Tolak domain proxy `X-Proxy-Url` yang hasil resolusi DNS-nya mengarah ke IP internal/terlarang."""
+    if not canon_proxy_url or canon_proxy_url == _DIRECT_PROXY_SENTINEL:
+        return
+    parsed = urlparse(canon_proxy_url)
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        return
+    scheme = (parsed.scheme or "").lower()
+    port = parsed.port or (1080 if scheme.startswith("socks") else 80)
+    try:
+        ip_obj = ipaddress.ip_address(host)
+    except ValueError:
+        ip_obj = None
+    if ip_obj is not None:
+        if _is_disallowed_proxy_ip(ip_obj):
+            raise ValueError("alamat IP proxy loopback/link-local/reserved tidak diizinkan")
+        return
+    try:
+        infos = await asyncio.wait_for(
+            asyncio.get_running_loop().getaddrinfo(host, port, type=socket.SOCK_STREAM),
+            timeout=timeout,
+        )
+    except (OSError, asyncio.TimeoutError):
+        return
+    for info in infos:
+        sockaddr = info[4] if len(info) > 4 else None
+        if not sockaddr:
+            continue
+        raw_ip = str(sockaddr[0]).split("%", 1)[0]
+        try:
+            resolved_ip = ipaddress.ip_address(raw_ip)
+        except ValueError:
+            continue
+        if _is_disallowed_proxy_ip(resolved_ip):
+            raise ValueError("host proxy mengarah ke alamat IP internal/terlarang")
 
 
 def _canon_static_proxy(raw: str) -> str:

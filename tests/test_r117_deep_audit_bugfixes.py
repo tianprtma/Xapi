@@ -3434,3 +3434,317 @@ async def test_search_timeline_fallback_guards_all_routes():
             r_fb_exc = await call_route()
         assert r_fb_exc.status_code == 429, name
         assert pw_boom.await_count == 1, name
+
+
+# ── 51. Pass 51: 9-bug proxy security, reliability, leak & isolation audit ──
+
+@pytest.mark.asyncio
+async def test_pass51_proxy_audit_9_bugfixes(monkeypatch):
+    import socket as _socket
+    from app.auth import WarmNetworkError, warm_session
+    from app.config import (
+        HEADER_PARITY,
+        normalize_proxy_input,
+        redact_proxy_creds,
+        reset_request_proxy,
+        set_request_proxy,
+        split_proxy_list,
+        validate_proxy_dns,
+        validate_proxy_url,
+    )
+    from app.response_cache import ResponseCache
+    from app.routers.dm import _is_fatal_proxy_or_auth_err
+    from app.security import RequestProxyMiddleware
+    from tid_provider import TIDProvider
+    import main as app_main
+    import playwright_search as pws
+
+    tok = "a" * 40
+
+    # 1. TIDProvider._fetch_home_via_client strips auth_token on direct fallback when proxy fails & passes default_headers
+    monkeypatch.setattr(pws, "PLAYWRIGHT_ENABLED", False)
+    tp = TIDProvider()
+    ctx_tok = set_request_proxy(validate_proxy_url("http://usr:secret51@31.6.46.27:12323"))
+    try:
+        sess_kwargs_seen: list[dict] = []
+
+        def _fake_cffi_sess(**kw):
+            sess_kwargs_seen.append(dict(kw))
+            return MagicMock(
+                get=AsyncMock(return_value=MagicMock(status_code=407, text="Proxy Auth")),
+                close=AsyncMock(),
+            )
+
+        def _fake_bounded():
+            inst = MagicMock()
+            inst.__enter__.return_value = inst
+            inst.proxies = {}
+            inst.request = lambda *a, **kw: MagicMock(status_code=200, content=b"<html><svg id='loading-x-anim-0'></svg></html>")
+            inst.get = lambda *a, **kw: MagicMock(
+                status_code=200,
+                text="https://abs.twimg.com/responsive-web/client-web/ondemand.s.1234abcda.js",
+                content=b"console.log('ok')",
+            )
+            return inst
+
+        with (
+            patch("curl_cffi.requests.AsyncSession", side_effect=_fake_cffi_sess),
+            patch("tid_provider._BoundedSession", side_effect=_fake_bounded),
+            patch("tid_provider.ClientTransaction", return_value="CT_OK"),
+        ):
+            await tp._refresh(tok)
+        assert len(sess_kwargs_seen) == 2
+        assert "proxies" in sess_kwargs_seen[0]
+        assert sess_kwargs_seen[0]["cookies"].get("auth_token") == tok
+        assert sess_kwargs_seen[0]["default_headers"] is (not HEADER_PARITY)
+        assert "proxies" not in sess_kwargs_seen[1]
+        assert "auth_token" not in sess_kwargs_seen[1]["cookies"]
+        assert "x-twitter-auth-type" not in sess_kwargs_seen[1]["headers"]
+        assert sess_kwargs_seen[1]["default_headers"] is (not HEADER_PARITY)
+    finally:
+        reset_request_proxy(ctx_tok)
+
+    # 2. validate_proxy_dns + RequestProxyMiddleware blocks DNS rebinding SSRF to loopback/IMDS
+    loop = asyncio.get_running_loop()
+
+    async def _down(scope, receive, send):
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"ok", "more_body": False})
+
+    mw = RequestProxyMiddleware(_down)
+
+    async def _noop(*_a, **_kw):
+        return None
+
+    for bad_ip in ("127.0.0.1", "169.254.169.254"):
+        sent_dns: list[dict] = []
+
+        async def _cap_send(msg):
+            sent_dns.append(msg)
+
+        with patch.object(loop, "getaddrinfo", AsyncMock(return_value=[(2, 1, 6, "", (bad_ip, 8080))])):
+            await mw({"type": "http", "headers": [(b"x-proxy-url", b"http://usr:sec51@rebind.attacker.example:8080")]}, _noop, _cap_send)
+        assert sent_dns[0]["status"] == 400
+        assert b"sec51" not in sent_dns[1]["body"]
+
+    with patch.object(loop, "getaddrinfo", AsyncMock(return_value=[(2, 1, 6, "", ("93.184.216.34", 8080))])):
+        await validate_proxy_dns("http://public.proxy.example:8080")
+
+    with patch.object(loop, "getaddrinfo", AsyncMock(side_effect=_socket.gaierror("offline"))):
+        await validate_proxy_dns("http://proxy.example.com:8080")
+
+    # 3. redact_proxy_creds completely redacts passwords containing '@' or quotes/angles
+    r1 = redact_proxy_creds("failed http://user:p@ss#123@proxy.example.com:8080/foo")
+    assert r1 == "failed http://***@proxy.example.com:8080/foo"
+    assert "ss#123" not in r1
+    r2 = redact_proxy_creds("ProxyError: Cannot connect to proxy http://usr:p'ss@1.2.3.4:8080")
+    assert r2 == "ProxyError: Cannot connect to proxy http://***@1.2.3.4:8080"
+    r3 = redact_proxy_creds("http://user:s'ec\"re<t>@31.6.46.27:12323")
+    assert r3 == "http://***@31.6.46.27:12323"
+
+    # 4. _Socks5AuthRelayPool._pump idle timeout & _handle_client sibling cancel + _active_conns cleanup
+    relay_pool = pws._Socks5AuthRelayPool()
+    relay_pool.RELAY_IDLE_TIMEOUT = 0.08
+
+    stalled_reader = asyncio.StreamReader()
+    fake_writer = MagicMock(can_write_eof=lambda: False, close=MagicMock())
+    await relay_pool._pump(stalled_reader, fake_writer, idle_timeout=0.05)
+    fake_writer.close.assert_called_once()
+
+    # Simulate upstream closing one direction while client stalls -> sibling cancels and _active_conns returns to 0
+    up_server = await asyncio.start_server(
+        lambda r, w: _socks5_eof_upstream(r, w),
+        host="127.0.0.1",
+        port=0,
+    )
+    up_port = up_server.sockets[0].getsockname()[1]
+
+    async def _socks5_test_client():
+        cfg = await relay_pool.resolve_playwright_proxy({"server": f"socks5://127.0.0.1:{up_port}", "username": "u", "password": "p"})
+        lport = int(cfg["server"].rsplit(":", 1)[1])
+        cr, cw = await asyncio.open_connection("127.0.0.1", lport)
+        cw.write(b"\x05\x01\x00")
+        await cw.drain()
+        assert await cr.readexactly(2) == b"\x05\x00"
+        cw.write(b"\x05\x01\x00\x01\x7f\x00\x00\x01\x00\x50")
+        await cw.drain()
+        assert await cr.readexactly(4) == b"\x05\x00\x00\x01"
+        await cr.read()  # upstream sends EOF immediately; client does NOT send FIN yet -> relay must finish quickly via sibling cancel
+        cw.close()
+        await cw.wait_closed()
+
+    try:
+        await asyncio.wait_for(_socks5_test_client(), timeout=3.0)
+        await asyncio.sleep(0.05)
+        assert relay_pool._active_conns == {}
+    finally:
+        await relay_pool.close_all()
+        up_server.close()
+        await up_server.wait_closed()
+
+    # 5. _resolve_safe_upstream_ips orders IPv4 ahead of IPv6 & _handle_client falls back across IPs
+    pool_ip = pws._Socks5AuthRelayPool()
+    with patch.object(
+        loop,
+        "getaddrinfo",
+        AsyncMock(return_value=[
+            (30, 1, 6, "", ("2606:4700::1", 1080, 0, 0)),
+            (2, 1, 6, "", ("93.184.216.34", 1080)),
+        ]),
+    ):
+        ips = await pool_ip._resolve_safe_upstream_ips("dualstack.example", 1080)
+        assert ips == ["93.184.216.34", "2606:4700::1"]
+
+    # Fallback on unreachable first IP to reachable second IP inside _handle_client
+    up2_srv = await asyncio.start_server(
+        lambda r, w: _socks5_eof_upstream(r, w),
+        host="127.0.0.1",
+        port=0,
+    )
+    up2_port = up2_srv.sockets[0].getsockname()[1]
+    tried_ips: list[str] = []
+    orig_open_conn = asyncio.open_connection
+
+    async def _fake_open_conn(host, port, *a, **kw):
+        if port == up2_port and host == "198.51.100.1":
+            tried_ips.append(host)
+            raise OSError("Network is unreachable")
+        if port == up2_port and host == "93.184.216.34":
+            tried_ips.append(host)
+            return await orig_open_conn("127.0.0.1", up2_port, *a, **kw)
+        return await orig_open_conn(host, port, *a, **kw)
+
+    try:
+        with (
+            patch.object(pool_ip, "_resolve_safe_upstream_ips", AsyncMock(return_value=["198.51.100.1", "93.184.216.34"])),
+            patch("asyncio.open_connection", side_effect=_fake_open_conn),
+        ):
+            cfg2 = await pool_ip.resolve_playwright_proxy({"server": f"socks5://dual.example:{up2_port}", "username": "u", "password": "p"})
+            lp2 = int(cfg2["server"].rsplit(":", 1)[1])
+            cr2, cw2 = await asyncio.open_connection("127.0.0.1", lp2)
+            cw2.write(b"\x05\x01\x00")
+            await cw2.drain()
+            assert await cr2.readexactly(2) == b"\x05\x00"
+            cw2.write(b"\x05\x01\x00\x01\x7f\x00\x00\x01\x00\x50")
+            await cw2.drain()
+            assert await cr2.readexactly(4) == b"\x05\x00\x00\x01"
+            cw2.close()
+            await cw2.wait_closed()
+        assert tried_ips == ["198.51.100.1", "93.184.216.34"]
+    finally:
+        await pool_ip.close_all()
+        up2_srv.close()
+        await up2_srv.wait_closed()
+
+    # 6. warm_session raises WarmNetworkError(502) (NOT 401 InvalidTokenError) on empty 200 body via proxy
+    empty_client = MagicMock(
+        get=AsyncMock(return_value=MagicMock(status_code=200, url="https://x.com/home", text="")),
+    )
+    empty_client.cookies.jar = []
+    empty_client.cookies.set = MagicMock()
+    ctx_tok6 = set_request_proxy(validate_proxy_url("http://31.6.46.27:12323"))
+    ss_inv6 = AsyncMock()
+    try:
+        with (
+            patch("app.auth.SessionStore.get", return_value=MagicMock(lookup=AsyncMock(return_value=None), invalidate=ss_inv6)),
+            patch("app.auth.ClientPool.get", return_value=MagicMock(invalidate=AsyncMock())),
+        ):
+            with pytest.raises(WarmNetworkError) as exc6:
+                await warm_session(empty_client, tok)
+        assert exc6.value.http_status == 502
+        ss_inv6.assert_not_awaited()
+    finally:
+        reset_request_proxy(ctx_tok6)
+
+    # 7. main._parse_env_value preserves per-entry quotes for comma-containing passwords
+    parsed_env = app_main._parse_env_value('"http://u:p,1@1.2.3.4:8080","http://u:p,2@5.6.7.8:8080" # proxies')
+    assert parsed_env == '"http://u:p,1@1.2.3.4:8080","http://u:p,2@5.6.7.8:8080"'
+    normed = [validate_proxy_url(normalize_proxy_input(x)) for x in split_proxy_list(parsed_env)]
+    assert normed == ["http://u:p%2C1@1.2.3.4:8080", "http://u:p%2C2@5.6.7.8:8080"]
+    assert app_main._parse_env_value('"single_val" # comment') == "single_val"
+
+    # 8. ResponseCache isolates entries per proxy and supports scoped invalidation
+    rc = ResponseCache()
+    payload_a = {"status": "ok", "data": {"data": {"proxy": "A"}}}
+    payload_b = {"status": "ok", "data": {"data": {"proxy": "B"}}}
+    t_a = set_request_proxy("http://1.1.1.1:8080")
+    try:
+        await rc.store("UserByScreenName", {"screen_name": "x"}, tok, payload_a)
+        assert await rc.lookup("UserByScreenName", {"screen_name": "x"}, tok) == payload_a
+    finally:
+        reset_request_proxy(t_a)
+
+    # Direct must NOT hit proxy A cache
+    assert await rc.lookup("UserByScreenName", {"screen_name": "x"}, tok) is None
+
+    t_b = set_request_proxy("http://2.2.2.2:8080")
+    try:
+        assert await rc.lookup("UserByScreenName", {"screen_name": "x"}, tok) is None
+        await rc.store("UserByScreenName", {"screen_name": "x"}, tok, payload_b)
+        rc.invalidate_token(tok, all_proxies=False)
+        assert await rc.lookup("UserByScreenName", {"screen_name": "x"}, tok) is None
+    finally:
+        reset_request_proxy(t_b)
+
+    t_a2 = set_request_proxy("http://1.1.1.1:8080")
+    try:
+        assert await rc.lookup("UserByScreenName", {"screen_name": "x"}, tok) == payload_a
+        rc.invalidate_token(tok, all_proxies=True)
+        assert await rc.lookup("UserByScreenName", {"screen_name": "x"}, tok) is None
+    finally:
+        reset_request_proxy(t_a2)
+
+    # 9. _is_fatal_proxy_or_auth_err catches 502 HTML & skips CF 403; XChatContextPool re-resolves relay port on retry
+    assert _is_fatal_proxy_or_auth_err({"status": "error", "http_status": 502, "error": "<html>502 Bad Gateway</html>"}) is True
+    assert _is_fatal_proxy_or_auth_err({"status": "error", "http_status": 403, "error": "warm-up failed: GET https://x.com/home returned HTTP 403"}) is False
+
+    xpool = pws.XChatContextPool()
+    ctx_old = MagicMock(pages=[], add_cookies=AsyncMock(), add_init_script=AsyncMock(), close=AsyncMock())
+    ctx_new = MagicMock(pages=[], add_cookies=AsyncMock(), add_init_script=AsyncMock(), close=AsyncMock())
+    key_x = __import__("hashlib").sha256(f"xchat:{tok}".encode()).hexdigest()[:16]
+    xpool._ctxs[key_x] = ctx_old
+    xpool._ctx_proxy[key_x] = "http://old.example:8080"
+    xpool._ctx_use[id(ctx_old)] = 1
+
+    resolve_ports = iter([51011, 51012, 51013])
+    fake_drv = MagicMock()
+    fake_drv.chromium.launch_persistent_context = AsyncMock(return_value=ctx_new)
+
+    async def _release_soon():
+        await asyncio.sleep(0.05)
+        await xpool.release(tok, ctx_old)
+
+    with (
+        patch("app.config.proxy_for_token", return_value="socks5://u:p@93.184.216.34:1080"),
+        patch("app.config.playwright_proxy_for_token", return_value={"server": "socks5://93.184.216.34:1080", "username": "u", "password": "p"}),
+        patch.object(pws._Socks5AuthRelayPool.get(), "resolve_playwright_proxy", AsyncMock(side_effect=lambda _p: {"server": f"socks5://127.0.0.1:{next(resolve_ports)}"})),
+        patch.object(pws.PlaywrightPool.get(), "driver", AsyncMock(return_value=fake_drv)),
+        patch("playwright_search._apply_session_cookies", AsyncMock()),
+    ):
+        rel_task = asyncio.create_task(_release_soon())
+        acquired = await xpool.acquire(tok)
+        await rel_task
+    assert acquired is ctx_new
+    assert fake_drv.chromium.launch_persistent_context.call_args.kwargs["proxy"] == {"server": "socks5://127.0.0.1:51013"}
+    await xpool.close_all()
+
+
+async def _socks5_eof_upstream(r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
+    try:
+        greet = await r.readexactly(2)
+        _ = await r.readexactly(greet[1])
+        w.write(b"\x05\x00")
+        await w.drain()
+        req = await r.readexactly(4)
+        atyp = req[3]
+        if atyp == 0x01:
+            await r.readexactly(6)
+        elif atyp == 0x03:
+            d = await r.readexactly(1)
+            await r.readexactly(d[0] + 2)
+        elif atyp == 0x04:
+            await r.readexactly(18)
+        w.write(b"\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00")
+        await w.drain()
+    finally:
+        w.close()

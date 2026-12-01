@@ -27,6 +27,7 @@ from .config import (
     redact_proxy_creds,
     reset_request_proxy,
     set_request_proxy,
+    validate_proxy_dns,
     validate_proxy_url,
 )
 
@@ -398,6 +399,7 @@ class RequestProxyMiddleware:
             return
         try:
             validated = validate_proxy_url(raw_proxy)
+            await validate_proxy_dns(validated)
         except ValueError as exc:
             import json as _json
             from .errors import build_error

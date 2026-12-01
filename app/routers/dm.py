@@ -121,19 +121,13 @@ async def v2_chat_members(conversation_id: str = PathParam(..., pattern=r"^\d+$"
 
 def _is_fatal_proxy_or_auth_err(res: Any) -> bool:
     """True bila panggilan pertama sudah membuktikan `auth_token` invalid (401)
-    atau kegagalan di tingkat proxy/jaringan (`warm-up failed:`, `upstream request failed:`,
-    `rejected by proxy/upstream`, `non-JSON`, atau 402/407 `_no_retry`), sehingga fallback
-    beruntun ke endpoint lain hanya akan menggandakan hang."""
+    atau kegagalan di tingkat proxy/jaringan (termasuk 502/503/504 HTML gateway),
+    sehingga fallback beruntun ke endpoint lain hanya akan menggandakan hang."""
     if not isinstance(res, dict):
         return False
     if res.get("status") == "invalid":
         return True
-    if res.get("status") != "error":
-        return False
-    if res.get("_no_retry"):
-        return True
-    err_s = str(res.get("error") or "")
-    return err_s.startswith(("warm-up failed:", "upstream request failed:", "rejected by proxy/upstream", "non-JSON"))
+    return is_dead_proxy_error_result(res)
 
 
 def _is_dead_proxy_err(res: Any) -> bool:

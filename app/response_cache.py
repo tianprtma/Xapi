@@ -12,12 +12,13 @@ NOTE: WORKER=1 — cache per-worker. Multi-worker = duplicate cache.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import time
 from collections import OrderedDict
 from typing import Any, Optional
 
-from .config import RESPONSE_CACHE_TTL, token_key
+from .config import RESPONSE_CACHE_TTL, proxy_for_token, token_key
 
 
 # Operations yang aman di-cache (read-only, deterministic given vars + token).
@@ -49,9 +50,16 @@ ALL_CACHEABLE_OPS = CACHEABLE_OPS | PLAYWRIGHT_CACHEABLE_OPS
 MAX_CACHE_ENTRIES = 2000
 
 
+def _proxy_tag(auth_token: str) -> str:
+    proxy = proxy_for_token(auth_token)
+    if not proxy:
+        return "direct"
+    return hashlib.sha256(proxy.encode("utf-8")).hexdigest()[:12]
+
+
 def _key(operation: str, variables: dict[str, Any], auth_token: str) -> tuple:
-    """Stable tuple key. Hashes auth_token so plaintext doesn't sit in memory."""
-    return (operation, json.dumps(variables, sort_keys=True, default=str), token_key(auth_token))
+    """Stable tuple key scoped by proxy. Hashes auth_token so plaintext doesn't sit in memory."""
+    return (operation, json.dumps(variables, sort_keys=True, default=str), token_key(auth_token), _proxy_tag(auth_token))
 
 
 class ResponseCache:
@@ -131,12 +139,16 @@ class ResponseCache:
             while len(self._cache) > MAX_CACHE_ENTRIES:
                 self._cache.popitem(last=False)
 
-    def invalidate_token(self, auth_token: str) -> None:
-        """Evict all cached responses for a revoked/invalidated `auth_token`."""
+    def invalidate_token(self, auth_token: str, *, all_proxies: bool = True) -> None:
+        """Evict cached responses for a revoked/invalidated `auth_token` (or active proxy slot)."""
         if not auth_token or not self._cache:
             return
         tkey = token_key(auth_token)
-        for k in [k for k in self._cache if len(k) >= 3 and k[2] == tkey]:
+        ptag = None if all_proxies else _proxy_tag(auth_token)
+        for k in [
+            k for k in self._cache
+            if len(k) >= 3 and k[2] == tkey and (ptag is None or (len(k) >= 4 and k[3] == ptag))
+        ]:
             self._cache.pop(k, None)
 
     async def stats(self) -> dict[str, Any]:

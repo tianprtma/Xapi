@@ -165,6 +165,7 @@ class TIDProvider:
                 from curl_cffi.requests import AsyncSession
 
                 from app.config import (
+                    HEADER_PARITY,
                     gen_ct0,
                     headers_for_token,
                     profile_for_token,
@@ -176,9 +177,17 @@ class TIDProvider:
                 proxy = None if proxy_home_failed else proxy_for_token(auth_token)
                 candidates = [proxy, None] if proxy else [None]
                 for use_px in candidates:
+                    is_direct_fallback = bool(proxy) and (use_px is None)
+                    req_headers = dict(headers_for_token(auth_token))
+                    if is_direct_fallback:
+                        req_headers.pop("x-twitter-auth-type", None)
+                        req_cookies: dict[str, str] = {}
+                    else:
+                        req_cookies = {"auth_token": auth_token, "ct0": gen_ct0()}
                     kwargs: dict[str, Any] = dict(
-                        cookies={"auth_token": auth_token, "ct0": gen_ct0()},
-                        headers=headers_for_token(auth_token),
+                        cookies=req_cookies,
+                        headers=req_headers,
+                        default_headers=not HEADER_PARITY,
                         timeout=20.0,
                         impersonate=prof["impersonate"],
                         allow_redirects=True,

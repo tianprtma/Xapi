@@ -32,6 +32,24 @@ import os as _os
 import re as _re_env
 from pathlib import Path as _Path
 
+def _parse_env_value(raw_val: str) -> str:
+    """Parse nilai `.env` tanpa merusak kutip per-entri pada `PROXY_LIST` ber-koma."""
+    v = (raw_val or "").strip()
+    in_sq = False
+    in_dq = False
+    for idx, ch in enumerate(v):
+        if ch == "'" and not in_dq:
+            in_sq = not in_sq
+        elif ch == '"' and not in_sq:
+            in_dq = not in_dq
+        elif ch == "#" and not in_sq and not in_dq and idx > 0 and v[idx - 1].isspace():
+            v = v[:idx].rstrip()
+            break
+    while len(v) >= 2 and v[0] == v[-1] and v[0] in ('"', "'") and v[0] not in v[1:-1]:
+        v = v[1:-1]
+    return v
+
+
 _env_file = _Path(__file__).resolve().parent / ".env"
 if _env_file.is_file():
     for _line in _env_file.read_text(encoding="utf-8").splitlines():
@@ -39,13 +57,7 @@ if _env_file.is_file():
         if not _line or _line.startswith("#") or "=" not in _line:
             continue
         _k, _v = _line.split("=", 1)
-        _v_clean = _v.strip()
-        _quoted = len(_v_clean) >= 2 and _v_clean[0] == _v_clean[-1] and _v_clean[0] in ('"', "'")
-        while len(_v_clean) >= 2 and _v_clean[0] == _v_clean[-1] and _v_clean[0] in ('"', "'"):
-            _v_clean = _v_clean[1:-1]
-        if not _quoted:
-            _v_clean = _re_env.split(r"\s+#", _v_clean, maxsplit=1)[0].strip()
-        _os.environ.setdefault(_k.strip(), _v_clean)
+        _os.environ.setdefault(_k.strip(), _parse_env_value(_v))
 
 import logging
 import secrets

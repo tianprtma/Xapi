@@ -2332,6 +2332,33 @@ async def send_xchat_dm_via_browser(
                 timeout=15000,
             )
 
+            # Tunggu daftar pesan chat sempat render sebelum mencatat prev_msg_count
+            # (mencegah false positive curCount > prevCount saat history baru selesai dimuat).
+            try:
+                await page.wait_for_function(
+                    """() => {
+                        const host = (() => {
+    if (window.__xchatHost && window.__xchatHost.isConnected
+        && (window.__xchatHost.shadowRoot || window.__xchatHost.querySelector('[data-testid^="dm-"]'))) {
+        return window.__xchatHost;
+    }
+    const legacy = document.querySelector('[data-testid="xchatEmbedRoute"]');
+    if (legacy && legacy.shadowRoot) { window.__xchatHost = legacy; return legacy; }
+    for (const el of document.querySelectorAll('*')) {
+        const sr = el.shadowRoot;
+        if (sr && sr.querySelector('[data-testid^="dm-"]')) { window.__xchatHost = el; return el; }
+    }
+    return null;
+})();
+                        const root = host?.shadowRoot || document;
+                        return root.querySelectorAll('[data-testid^="message-text-"]').length > 0;
+                    }""",
+                    timeout=3000,
+                )
+                await asyncio.sleep(0.4)
+            except Exception:
+                pass
+
             prev_msg_count = await page.evaluate(
                 """() => {
                     const host = (() => {
@@ -2351,6 +2378,24 @@ async def send_xchat_dm_via_browser(
                     return root.querySelectorAll('[data-testid^="message-text-"]').length;
                 }"""
             )
+
+            # Lacak respons POST XChat/DM agar tab tidak ditutup sebelum pengiriman selesai ke server X.
+            send_net_done = asyncio.Event()
+
+            def _on_send_resp(resp) -> None:
+                try:
+                    req = resp.request
+                    if req.method == "POST" and 200 <= resp.status < 300:
+                        u = (resp.url or "").lower()
+                        if any(k in u for k in ("xchat", "chat", "dm", "graphql", "message")):
+                            send_net_done.set()
+                except Exception:
+                    pass
+
+            try:
+                page.on("response", _on_send_resp)
+            except Exception:
+                pass
 
             inserted = await page.evaluate(
                 """({sel, msg}) => {
@@ -2380,9 +2425,10 @@ async def send_xchat_dm_via_browser(
                         else el.value = msg;
                         el.dispatchEvent(new Event('input', { bubbles: true }));
                         el.dispatchEvent(new Event('change', { bubbles: true }));
-                        return true;
+                        return ((el.value || '').trim().length > 0);
                     }
-                    return document.execCommand('insertText', false, msg);
+                    const ok = document.execCommand('insertText', false, msg);
+                    return Boolean(ok || ((el.textContent || '').trim().length > 0));
                 }""",
                 {"sel": DM_COMPOSER_SELECTOR, "msg": text},
             )
@@ -2392,11 +2438,12 @@ async def send_xchat_dm_via_browser(
             await asyncio.sleep(0.5)
             await page.keyboard.press("Enter")
 
-            # Verify delivery: composer cleared OR message count grew
-            delivered = False
-            try:
-                await page.wait_for_function(
-                    """({sel, prevCount}) => {
+            # Sidik jari ASCII/alfanumerik singkat dari teks untuk memastikan pesan benar-benar
+            # muncul di DOM (bukan sekadar history lama yang selesai render).
+            _ascii_words = re.findall(r"[A-Za-z0-9]{2,}", text or "")
+            _needle = " ".join(_ascii_words[:5]).lower()[:32]
+
+            _verify_fn = """({sel, prevCount, needle}) => {
                         const host = (() => {
     if (window.__xchatHost && window.__xchatHost.isConnected
         && (window.__xchatHost.shadowRoot || window.__xchatHost.querySelector('[data-testid^="dm-"]'))) {
@@ -2413,20 +2460,79 @@ async def send_xchat_dm_via_browser(
                         const root = host?.shadowRoot || document;
                         const el = root.querySelector(sel);
                         const val = el ? ((el.value ?? el.textContent) || '').trim() : '';
-                        const curCount = root.querySelectorAll('[data-testid^="message-text-"]').length;
-                        return val.length === 0 || curCount > prevCount;
-                    }""",
-                    arg={"sel": DM_COMPOSER_SELECTOR, "prevCount": prev_msg_count},
-                    timeout=8000,
+                        const nodes = root.querySelectorAll('[data-testid^="message-text-"]');
+                        const curCount = nodes.length;
+                        let matchedNeedle = false;
+                        if (needle && curCount > 0) {
+                            const start = Math.max(0, curCount - 3);
+                            for (let i = start; i < curCount; i++) {
+                                const norm = (nodes[i].innerText || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+                                if (norm.includes(needle)) { matchedNeedle = true; break; }
+                            }
+                        }
+                        return val.length === 0 && (matchedNeedle || curCount > prevCount);
+                    }"""
+
+            delivered = False
+            try:
+                await page.wait_for_function(
+                    _verify_fn,
+                    arg={"sel": DM_COMPOSER_SELECTOR, "prevCount": prev_msg_count, "needle": _needle},
+                    timeout=3500,
                 )
                 delivered = True
             except Exception:
-                delivered = False
+                # Fallback: klik tombol kirim bila Enter tidak memicu submit
+                try:
+                    await page.evaluate(
+                        """(sel) => {
+                            const host = (() => {
+    if (window.__xchatHost && window.__xchatHost.isConnected
+        && (window.__xchatHost.shadowRoot || window.__xchatHost.querySelector('[data-testid^="dm-"]'))) {
+        return window.__xchatHost;
+    }
+    const legacy = document.querySelector('[data-testid="xchatEmbedRoute"]');
+    if (legacy && legacy.shadowRoot) { window.__xchatHost = legacy; return legacy; }
+    for (const el of document.querySelectorAll('*')) {
+        const sr = el.shadowRoot;
+        if (sr && sr.querySelector('[data-testid^="dm-"]')) { window.__xchatHost = el; return el; }
+    }
+    return null;
+})();
+                            const root = host?.shadowRoot || document;
+                            const btn = root.querySelector(
+                                '[data-testid="dm-composer-send-button"], [data-testid="dmComposerSendButton"], ' +
+                                'button[aria-label*="Send" i], button[aria-label*="Kirim" i], button[type="submit"]'
+                            );
+                            if (btn && !btn.disabled) { btn.click(); return true; }
+                            const el = root.querySelector(sel);
+                            if (el) { el.focus(); }
+                            return false;
+                        }""",
+                        DM_COMPOSER_SELECTOR,
+                    )
+                    await page.keyboard.press("Enter")
+                except Exception:
+                    pass
+                try:
+                    await page.wait_for_function(
+                        _verify_fn,
+                        arg={"sel": DM_COMPOSER_SELECTOR, "prevCount": prev_msg_count, "needle": _needle},
+                        timeout=6500,
+                    )
+                    delivered = True
+                except Exception:
+                    delivered = False
 
             if not delivered:
-                return {"status": "error", "http_status": 502, "error": "XChat DM send not confirmed (composer still full and message count unchanged)"}
+                return {"status": "error", "http_status": 502, "error": "XChat DM send not confirmed (composer not cleared or message not rendered in DOM)"}
 
-            await asyncio.sleep(0.5)
+            # Tunggu pengiriman jaringan XChat selesai sebelum tab ditutup (hindari pesan terpotong in-flight).
+            try:
+                await asyncio.wait_for(send_net_done.wait(), timeout=3.0)
+                await asyncio.sleep(0.8)
+            except asyncio.TimeoutError:
+                await asyncio.sleep(1.5)
             return {
                 "status": "ok",
                 "data": {

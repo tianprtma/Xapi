@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 
-from app.responses import batch_finalize, write_finalize
+from app.responses import batch_finalize, finalize, write_finalize
 
 
 def response_json(response):
@@ -124,3 +124,84 @@ def test_batch_finalize_preserves_429_and_502_on_upstream_failure():
         }
     )
     assert resp_502.status_code == 502
+
+
+def test_finalize_maps_tweet_unavailable_to_403_and_not_found_to_404():
+    resp_403 = finalize(
+        {
+            "status": "ok",
+            "data": {
+                "data": {
+                    "tweetResult": {
+                        "result": {
+                            "__typename": "TweetUnavailable",
+                            "reason": "NsfwViewerHasNoStatedAge",
+                        }
+                    }
+                }
+            },
+        },
+        lambda payload: {
+            "errors": [
+                {
+                    "title": "Tweet Unavailable",
+                    "detail": "NsfwViewerHasNoStatedAge",
+                    "type": "tweet_unavailable",
+                    "status": 403,
+                }
+            ]
+        },
+        raw=False,
+    )
+    assert resp_403.status_code == 403
+    assert response_json(resp_403)["errors"][0]["type"] == "tweet_unavailable"
+
+    resp_404 = finalize(
+        {"status": "ok", "data": {}},
+        lambda payload: {"errors": [{"title": "Not Found", "detail": "Tweet not found", "type": "not_found"}]},
+        raw=False,
+    )
+    assert resp_404.status_code == 404
+
+
+def test_batch_finalize_returns_403_for_all_unavailable_and_200_when_mixed():
+    resp_all_with_status = batch_finalize(
+        {
+            "data": [],
+            "meta": {"result_count": 0},
+            "errors": [
+                {
+                    "id": "101",
+                    "title": "Tweet Unavailable",
+                    "type": "tweet_unavailable",
+                    "status": 403,
+                }
+            ],
+        }
+    )
+    assert resp_all_with_status.status_code == 403
+
+    resp_all_without_status = batch_finalize(
+        {
+            "data": [],
+            "meta": {"result_count": 0},
+            "errors": [{"id": "101", "title": "Tweet Unavailable", "type": "tweet_unavailable"}],
+        }
+    )
+    assert resp_all_without_status.status_code == 403
+
+    resp_mixed = batch_finalize(
+        {
+            "data": [{"id": "102", "text": "ok"}],
+            "meta": {"result_count": 1},
+            "errors": [
+                {
+                    "id": "101",
+                    "title": "Tweet Unavailable",
+                    "type": "tweet_unavailable",
+                    "status": 403,
+                }
+            ],
+        }
+    )
+    assert resp_mixed.status_code == 200

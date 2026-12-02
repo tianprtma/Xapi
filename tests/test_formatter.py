@@ -4,6 +4,7 @@ import pytest
 from formatter import (
     _user_result_to_obj,
     _tweet_result_to_obj,
+    format_tweet,
     format_user,
     format_tweet_collection,
     format_error,
@@ -259,3 +260,145 @@ def test_format_tweet_collection_extracts_cursor_from_timeline_replace_entry():
     res = format_tweet_collection(gql)
     assert len(res["data"]) == 1
     assert res["meta"]["next_token"] == "DAABCgABGpage3cursor"
+
+
+class TestTweetUnavailableAndTombstone:
+    def test_tweet_result_to_obj_rejects_unavailable_and_missing_id(self):
+        assert _tweet_result_to_obj({"__typename": "TweetUnavailable", "reason": "NsfwViewerHasNoStatedAge"}) is None
+        assert _tweet_result_to_obj({"__typename": "Tweet", "legacy": {"full_text": "orphan"}}) is None
+
+    def test_format_tweet_unavailable_age_gate_returns_403_error(self):
+        gql = {
+            "data": {
+                "tweetResult": {
+                    "result": {
+                        "__typename": "TweetUnavailable",
+                        "reason": "NsfwViewerHasNoStatedAge",
+                    }
+                }
+            }
+        }
+        out = format_tweet(gql)
+        assert "data" not in out
+        err = out["errors"][0]
+        assert err["type"] == "tweet_unavailable"
+        assert err["status"] == 403
+        assert err["reason"] == "NsfwViewerHasNoStatedAge"
+
+    def test_format_tweet_unavailable_bounce_deleted_stays_not_found(self):
+        gql = {
+            "data": {
+                "tweetResult": {
+                    "result": {
+                        "__typename": "TweetUnavailable",
+                        "reason": "BounceDeleted",
+                    }
+                }
+            }
+        }
+        out = format_tweet(gql)
+        assert out["errors"][0]["type"] == "not_found"
+
+    def test_format_tweet_tombstone_suspended_vs_deleted(self):
+        suspended = {
+            "data": {
+                "tweetResult": {
+                    "result": {
+                        "__typename": "TweetTombstone",
+                        "tombstone": {
+                            "text": {"text": "This Post is from a suspended account."}
+                        },
+                    }
+                }
+            }
+        }
+        out_susp = format_tweet(suspended)
+        assert out_susp["errors"][0]["type"] == "tweet_unavailable"
+        assert out_susp["errors"][0]["status"] == 403
+
+        deleted = {
+            "data": {
+                "tweetResult": {
+                    "result": {
+                        "__typename": "TweetTombstone",
+                        "tombstone": {
+                            "text": {"text": "This Post was deleted by the Post author."}
+                        },
+                    }
+                }
+            }
+        }
+        assert format_tweet(deleted)["errors"][0]["type"] == "not_found"
+
+        empty_tomb = {"data": {"tweetResult": {"result": {"__typename": "TweetTombstone"}}}}
+        assert format_tweet(empty_tomb)["errors"][0]["type"] == "not_found"
+
+    def test_format_tweet_visibility_wrapper_around_unavailable(self):
+        gql = {
+            "data": {
+                "tweetResult": {
+                    "result": {
+                        "__typename": "TweetWithVisibilityResults",
+                        "tweet": {
+                            "__typename": "TweetUnavailable",
+                            "reason": "NsfwLoggedOut",
+                        },
+                    }
+                }
+            }
+        }
+        out = format_tweet(gql)
+        assert out["errors"][0]["type"] == "tweet_unavailable"
+        assert out["errors"][0]["status"] == 403
+        assert out["errors"][0]["reason"] == "NsfwLoggedOut"
+
+    def test_format_tweet_collection_skips_unavailable_entries(self):
+        gql = {
+            "data": {
+                "user": {
+                    "result": {
+                        "timeline_v2": {
+                            "timeline": {
+                                "instructions": [
+                                    {
+                                        "type": "TimelineAddEntries",
+                                        "entries": [
+                                            {
+                                                "entryId": "tweet-1",
+                                                "content": {
+                                                    "itemContent": {
+                                                        "itemType": "TimelineTweet",
+                                                        "tweet_results": {
+                                                            "result": {
+                                                                "__typename": "TweetUnavailable",
+                                                                "reason": "NsfwViewerHasNoStatedAge",
+                                                            }
+                                                        },
+                                                    }
+                                                },
+                                            },
+                                            {
+                                                "entryId": "tweet-2",
+                                                "content": {
+                                                    "itemContent": {
+                                                        "itemType": "TimelineTweet",
+                                                        "tweet_results": {
+                                                            "result": {
+                                                                "rest_id": "222",
+                                                                "legacy": {"full_text": "live"},
+                                                            }
+                                                        },
+                                                    }
+                                                },
+                                            },
+                                        ],
+                                    }
+                                ]
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        res = format_tweet_collection(gql)
+        assert [t["id"] for t in res["data"]] == ["222"]

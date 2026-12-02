@@ -123,7 +123,7 @@ def _tweet_result_to_obj(tweet_result: dict[str, Any]) -> Optional[dict[str, Any
     # TweetWithVisibilityResults wrapper
     if tweet_result.get("__typename") == "TweetWithVisibilityResults":
         tweet_result = tweet_result.get("tweet", {}) or {}
-    if tweet_result.get("__typename") == "TweetTombstone":
+    if tweet_result.get("__typename") in ("TweetTombstone", "TweetUnavailable"):
         return None
 
     legacy = tweet_result.get("legacy", {}) or {}
@@ -136,6 +136,8 @@ def _tweet_result_to_obj(tweet_result: dict[str, Any]) -> Optional[dict[str, Any
 
     entities = legacy.get("entities", {}) or {}
     tid = tweet_result.get("rest_id") or legacy.get("id_str")
+    if not tid:
+        return None
 
     return {
         "id": tid,
@@ -285,6 +287,47 @@ def _dm_attachment_obj(m: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _tweet_unavailable_error(tweet_result: dict[str, Any]) -> Optional[dict[str, Any]]:
+    """Build structured non-delete error for TweetUnavailable or non-delete TweetTombstone."""
+    if not isinstance(tweet_result, dict) or not tweet_result:
+        return None
+    tw = tweet_result
+    if tw.get("__typename") == "TweetWithVisibilityResults":
+        tw = tw.get("tweet", {}) or {}
+    if not isinstance(tw, dict):
+        return None
+    tname = tw.get("__typename")
+    if tname == "TweetUnavailable":
+        reason = str(tw.get("reason") or tw.get("message") or "").strip()
+        low = reason.lower()
+        if "deleted" in low or "dihapus" in low:
+            return None
+        return {
+            "title": "Tweet Unavailable",
+            "detail": reason or "Tweet unavailable",
+            "type": "tweet_unavailable",
+            "reason": reason or "Unavailable",
+            "status": 403,
+        }
+    if tname == "TweetTombstone":
+        tomb = tw.get("tombstone") or {}
+        txt_obj = tomb.get("text") if isinstance(tomb, dict) else {}
+        tomb_txt = (
+            txt_obj.get("text") if isinstance(txt_obj, dict) else str(txt_obj or "")
+        ).strip()
+        low = tomb_txt.lower()
+        if not tomb_txt or "deleted" in low or "dihapus" in low:
+            return None
+        return {
+            "title": "Tweet Unavailable",
+            "detail": tomb_txt,
+            "type": "tweet_unavailable",
+            "reason": "TweetTombstone",
+            "status": 403,
+        }
+    return None
+
+
 def format_tweet(gql: dict[str, Any]) -> dict[str, Any]:
     """Format TweetResultByRestId / CreateTweet."""
     data = (gql or {}).get("data") or {}
@@ -298,6 +341,9 @@ def format_tweet(gql: dict[str, Any]) -> dict[str, Any]:
         tw = (data.get("create_tweet") or {}).get("tweet") or {}
     obj = _tweet_result_to_obj(tw)
     if not obj:
+        unavail = _tweet_unavailable_error(tw)
+        if unavail is not None:
+            return {"errors": [unavail]}
         return {"errors": [{"title": "Not Found", "detail": "Tweet not found", "type": "not_found"}]}
 
     includes = _collect_includes_from_tweet(tw)

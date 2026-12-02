@@ -57,9 +57,12 @@ def finalize(
 
     if result.get("status") in ("ok", "valid"):
         formatted = formatter(result.get("data") or {})
-        # Error sintaks dari GraphQL (formatter detect schema mismatch)?
+        # Error sintaks dari GraphQL (formatter detect schema mismatch / unavailable)?
         if "errors" in formatted and not formatted.get("data"):
-            return JSONResponse(status_code=404, content=formatted)
+            first_err = formatted["errors"][0] if isinstance(formatted["errors"], list) and formatted["errors"] else {}
+            err_st = first_err.get("status") if isinstance(first_err, dict) else None
+            http_code = err_st if isinstance(err_st, int) and 400 <= err_st < 600 else 404
+            return JSONResponse(status_code=http_code, content=formatted)
         return JSONResponse(status_code=200, content=formatted)
 
     if result.get("status") == "invalid":
@@ -229,7 +232,7 @@ def batch_finalize(content: dict[str, Any]) -> JSONResponse:
         ]
         if 401 in statuses or "unauthorized" in types:
             return JSONResponse(status_code=401, content=content)
-        if 403 in statuses or "forbidden" in types:
+        if 403 in statuses or "forbidden" in types or "tweet_unavailable" in types:
             return JSONResponse(status_code=403, content=content)
         if 429 in statuses or "rate_limit_exceeded" in types:
             return JSONResponse(status_code=429, content=content)

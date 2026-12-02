@@ -154,6 +154,48 @@ class TestTweetNormalizer:
         result = format_tweet_collection(raw)
         assert "data" in result
 
+    def test_tweet_result_to_obj_edit_history_unedited(self):
+        tr = {
+            "rest_id": "100",
+            "legacy": {"full_text": "hello", "user_id_str": "1"},
+            "edit_control": {"edit_tweet_ids": ["100"], "edits_remaining": "5"},
+        }
+        obj = _tweet_result_to_obj(tr)
+        assert obj is not None
+        assert obj["edit_history_tweet_ids"] == ["100"]
+
+    def test_tweet_result_to_obj_edit_history_initial_version(self):
+        tr = {
+            "rest_id": "100",
+            "legacy": {"full_text": "v1", "user_id_str": "1"},
+            "edit_control": {"edit_tweet_ids": ["100", "200"], "edits_remaining": "4"},
+        }
+        obj = _tweet_result_to_obj(tr)
+        assert obj is not None
+        assert obj["edit_history_tweet_ids"] == ["100", "200"]
+
+    def test_tweet_result_to_obj_edit_history_edited_version(self):
+        tr = {
+            "rest_id": "200",
+            "legacy": {"full_text": "v2", "user_id_str": "1"},
+            "edit_control": {
+                "edit_control_initial": {
+                    "edit_tweet_ids": ["100", "200"],
+                    "edits_remaining": "4",
+                },
+                "initial_tweet_id": "100",
+            },
+        }
+        obj = _tweet_result_to_obj(tr)
+        assert obj is not None
+        assert obj["edit_history_tweet_ids"] == ["100", "200"]
+
+    def test_tweet_result_to_obj_edit_history_missing_edit_control(self):
+        tr = {"rest_id": "300", "legacy": {"full_text": "plain"}}
+        obj = _tweet_result_to_obj(tr)
+        assert obj is not None
+        assert obj["edit_history_tweet_ids"] == ["300"]
+
 
 class TestFormatError:
     def test_format_error_structure(self):

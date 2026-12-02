@@ -88,6 +88,34 @@ def format_user(gql: dict[str, Any]) -> dict[str, Any]:
 # ──────────────── Tweet normalizer ────────────────
 
 
+def _extract_edit_history_tweet_ids(
+    tweet_result: dict[str, Any], tid: Optional[str]
+) -> list[str]:
+    """Extract chronological edit_history_tweet_ids from GraphQL edit_control."""
+    seen: set[str] = set()
+    out: list[str] = []
+
+    def _push(val: Any) -> None:
+        s = str(val or "").strip()
+        if s and s not in seen:
+            seen.add(s)
+            out.append(s)
+
+    ec = tweet_result.get("edit_control")
+    if isinstance(ec, dict):
+        _push(ec.get("initial_tweet_id"))
+        ec_init = ec.get("edit_control_initial")
+        if isinstance(ec_init, dict):
+            _push(ec_init.get("initial_tweet_id"))
+            for eid in ec_init.get("edit_tweet_ids") or []:
+                _push(eid)
+        for eid in ec.get("edit_tweet_ids") or []:
+            _push(eid)
+
+    _push(tid)
+    return out
+
+
 def _tweet_result_to_obj(tweet_result: dict[str, Any]) -> Optional[dict[str, Any]]:
     """Convert tweet_results.result → X API v2 tweet object."""
     if not tweet_result:
@@ -107,15 +135,17 @@ def _tweet_result_to_obj(tweet_result: dict[str, Any]) -> Optional[dict[str, Any
     )
 
     entities = legacy.get("entities", {}) or {}
+    tid = tweet_result.get("rest_id") or legacy.get("id_str")
 
     return {
-        "id": tweet_result.get("rest_id") or legacy.get("id_str"),
+        "id": tid,
         "text": text,
         "author_id": author.get("rest_id") or legacy.get("user_id_str"),
         "created_at": legacy.get("created_at"),
         "lang": legacy.get("lang"),
         "conversation_id": legacy.get("conversation_id_str"),
         "in_reply_to_user_id": legacy.get("in_reply_to_user_id_str"),
+        "edit_history_tweet_ids": _extract_edit_history_tweet_ids(tweet_result, tid),
         "referenced_tweets": _build_referenced(legacy),
         "public_metrics": {
             "retweet_count": legacy.get("retweet_count"),

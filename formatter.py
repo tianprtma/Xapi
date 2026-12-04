@@ -462,12 +462,86 @@ def _entry_to_tweet(entry: dict[str, Any]) -> Optional[dict[str, Any]]:
     return None
 
 
+_UNAVAILABLE_TERMINAL_MARKERS = (
+    "suspend", "deactivat", "not found", "deleted", "withheld",
+)
+
+
+def _unavailable_reason_is_terminal(reason: Optional[str]) -> bool:
+    """True bila alasan Unavailable berarti akun memang hilang/nonaktif.
+
+    `NoReason` / kosong BUKAN terminal: X sering mengirim ini untuk akun yang
+    aktif tapi objek user-nya tidak di-resolve di timeline (kasus false
+    unfollow). Untuk alasan terminal, entry tetap dibuang agar alur
+    verifikasi/disclaimer suspend bot tidak berubah.
+    """
+    text = str(reason or "").strip().lower()
+    if not text or text == "noreason":
+        return False
+    return any(marker in text for marker in _UNAVAILABLE_TERMINAL_MARKERS)
+
+
+def _user_from_entry_id(entry: dict[str, Any],
+                        reason: Optional[str] = None) -> Optional[dict[str, Any]]:
+    """Recover user id dari `entryId` ("user-<rest_id>") saat objek user
+    di-resolve X sebagai `UserUnavailable`.
+
+    Timeline Following/Followers tetap menyertakan entri user yang valid tapi
+    kadang `user_results.result` = `UserUnavailable` / tanpa `rest_id`
+    (alasan `NoReason`, akun aktif). Tanpa fallback ini entry dibuang dan
+    konsumen membaca akun itu sebagai "hilang" (mis. false unfollow).
+    """
+    eid = str(entry.get("entryId") or "")
+    if eid.startswith("user-") and eid[5:].isdigit():
+        return {
+            "id": eid[5:],
+            "name": "",
+            "username": "",
+            "created_at": None,
+            "description": None,
+            "location": None,
+            "url": None,
+            "verified": False,
+            "protected": False,
+            "profile_image_url": None,
+            "default_profile_image": False,
+            "unavailable": True,
+            "unavailable_reason": reason,
+            "relationship": {
+                "following": None,
+                "followed_by": None,
+                "blocking": None,
+                "muting": None,
+            },
+            "public_metrics": {
+                "followers_count": None,
+                "following_count": None,
+                "tweet_count": None,
+                "listed_count": None,
+                "like_count": None,
+                "media_count": None,
+            },
+        }
+    return None
+
+
 def _entry_to_user(entry: dict[str, Any]) -> Optional[dict[str, Any]]:
     content = entry.get("content", {}) or {}
     item_content = content.get("itemContent") or {}
     if item_content.get("itemType") == "TimelineUser":
         ur = (item_content.get("user_results") or {}).get("result", {})
-        return _user_result_to_obj(ur)
+        obj = _user_result_to_obj(ur)
+        if obj is not None:
+            return obj
+        # X kadang membalas UserUnavailable tanpa data user walau entry-nya
+        # valid dan akun target aktif. Pulihkan id dari entryId agar akun
+        # tetap terhitung "masih ada di daftar following/followers".
+        reason = None
+        if isinstance(ur, dict):
+            reason = ur.get("reason") or ur.get("message")
+        if _unavailable_reason_is_terminal(reason):
+            return None
+        return _user_from_entry_id(entry, reason)
     return None
 
 
